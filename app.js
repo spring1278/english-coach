@@ -5,7 +5,7 @@
 const $ = (s) => document.querySelector(s);
 
 // index.html의 자산 쿼리(?v=)와 같은 값으로 유지 — 배포 시 함께 올린다
-const APP_VERSION = "20260713h";
+const APP_VERSION = "20261217c";
 
 const state = {
   profileId: "",
@@ -20,7 +20,10 @@ const state = {
   ttsAudio: null,
   azureKey: "",
   region: "koreacentral",
-  geminiKey: "",
+  geminiKey: "",       // 기본 키 (유료 권장)
+  geminiFreeKey: "",   // 예비 키 (무료) — 기본 키가 한도 초과·키 오류면 자동 전환
+  modelMode: "latest",   // latest(자동·최신 포함) | stable(자동·flash만) | custom(직접 지정)
+  modelName: "",
 };
 
 const MAX_REC_SEC = 20;
@@ -117,7 +120,16 @@ class WavRecorder {
 }
 
 /* ---------- 일별 집계 (localStorage, 대시보드용) ---------- */
-function todayKey() { return new Date().toISOString().slice(0, 10); }
+/* 날짜는 모두 기기 현지 시간 기준 (toISOString은 UTC라 한국에선 오전 9시 전이 전날이 됨) */
+function localDate(d = new Date()) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+function localDateTime(d = new Date()) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${localDate(d)} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function todayKey() { return localDate(); }
 
 function bumpDaily(patch) {
   const daily = JSON.parse(localStorage.getItem(pk("ec_daily")) || "{}");
@@ -138,6 +150,24 @@ function getBank() { return JSON.parse(localStorage.getItem(pk("ec_wrongbank")) 
 function setBank(bank) { localStorage.setItem(pk("ec_wrongbank"), JSON.stringify(bank)); }
 function reviewItems() { return getBank().filter((b) => !b.grad); }
 
+/* drill = 전체 시도 횟수, pass = 80점 이상 횟수. pass가 3이면 졸업.
+   pass가 없는 기존 항목은 0부터 셈 (과거 점수를 알 수 없음). 이미 졸업한 항목은 유지 */
+const PASS_SCORE = 80, PASS_COUNT = 3;
+function recordDrill(it, pron) {
+  it.drill = (it.drill || 0) + 1;
+  if (pron >= PASS_SCORE) it.pass = (it.pass || 0) + 1;
+  if ((it.pass || 0) >= PASS_COUNT) it.grad = true;
+}
+// 동기화 병합: 횟수는 큰 쪽, 졸업은 한쪽이라도 했으면 유지
+function mergeBankItem(x, y) {
+  return {
+    ...x,
+    drill: Math.max(x.drill || 0, y.drill || 0),
+    pass: Math.max(x.pass || 0, y.pass || 0),
+    grad: !!(x.grad || y.grad),
+  };
+}
+
 function addToBank(corrections, topic) {
   const bank = getBank();
   let added = 0;
@@ -151,7 +181,7 @@ function addToBank(corrections, topic) {
       right: String(c.right).trim(),
       reason: String(c.reason || "").trim(),
       topic: topic || "",
-      d: new Date().toISOString().slice(0, 10),
+      d: localDate(),
       drill: 0,
       grad: false,
     });
@@ -268,33 +298,214 @@ function renderPracticeInfo() {
   genBtn.classList.toggle("hidden", !allDone);
 }
 
-/* ---------- AI 새 문장 생성 (Gemini REST, 리포트와 같은 폴백 체인) ---------- */
-async function geminiJson(prompt) {
-  const models = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite"];
+/* ---------- Gemini 모델 자동 선택 ----------
+   ListModels(키로 조회, 24시간 캐시)에서 최신 모델을 골라 순서대로 시도한다.
+   목록에 있어도 실제로는 멈추거나(타임아웃) 한도 0(429)·판매 종료(404)인 모델이 있어서,
+   실패한 모델은 6시간 동안 건너뛰고(ec_model_bad) 검증된 고정 모델을 마지막 안전망으로 둔다. */
+const GEMINI_API = "https://generativelanguage.googleapis.com/v1beta";
+const MODEL_LIST_TTL = 24 * 3600 * 1000;
+const MODEL_BAD_TTL = 6 * 3600 * 1000;      // 404·429·무응답
+const MODEL_BUSY_TTL = 20 * 60 * 1000;      // 503 (일시 과부하)
+const REPORT_FALLBACK = ["gemini-2.5-flash", "gemini-flash-latest"];
+const REPORT_TRY_STABLE = 2;    // 자동(안정) 후보 개수 (안전망 별도) — 신형 flash는 과부하·지연이 잦아 적게
+const REPORT_TRY_LATEST = 4;    // 자동(최신 포함) 후보 개수 — gemini-4-* 등 실패 모델은 건너뛰기 표시되어 곧 줄어듦
+const REPORT_AUTO_TIMEOUT_MS = 25000;   // 자동·직접 지정 모델 (thinking 모델은 느릴 수 있음)
+const REPORT_TIMEOUT_MS = 30000;        // 고정 안전망 모델
+const NOT_TEXT_MODEL = /image|tts|embed|robotics|transcribe|translate|omni|computer|customtools|nano|banana|lyria|decision|live|audio|duplex/;
+const NOT_LIVE_MODEL = /translate|transcribe|robotics|thinking|duplex|image|tts/;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function modelBad() {
+  const o = JSON.parse(localStorage.getItem("ec_model_bad") || "{}");
+  const now = Date.now();
+  for (const k of Object.keys(o)) if (o[k] < now) delete o[k];
+  return o;
+}
+function markModelBad(name, ttl = MODEL_BAD_TTL) {
+  const o = modelBad();
+  o[name] = Date.now() + ttl;
+  localStorage.setItem("ec_model_bad", JSON.stringify(o));
+}
+
+async function fetchTimeout(url, opts, ms) {
+  const ac = new AbortController();
+  const t = setTimeout(() => ac.abort(), ms);
+  try { return await fetch(url, { ...opts, signal: ac.signal }); }
+  finally { clearTimeout(t); }
+}
+
+/* Gemini 키 목록: 기본 키 → 예비 키 순. 한도 초과(429)·키 오류면 다음 키로 자동 전환.
+   건너뛰기 표시(ec_model_bad)는 "키 끝 6자리|모델" 단위 — 유료 키에서 되는 모델이 무료 키 실패로 막히지 않게 */
+function geminiKeys() {
+  const ks = [];
+  if (state.geminiKey) ks.push({ key: state.geminiKey, label: "기본" });
+  if (state.geminiFreeKey && state.geminiFreeKey !== state.geminiKey) ks.push({ key: state.geminiFreeKey, label: "예비" });
+  return ks;
+}
+const keyTag = (k) => k.key.slice(-6);
+const badTag = (k, m) => keyTag(k) + "|" + m;
+
+async function fetchModelList() {
+  const keys = geminiKeys();
+  if (!keys.length) return null;
+  const keyId = keyTag(keys[0]);
+  let cache = null;
+  try { cache = JSON.parse(localStorage.getItem("ec_models") || "null"); } catch {}
+  if (cache && cache.k === keyId && Date.now() - cache.t < MODEL_LIST_TTL) return cache;
+  try {
+    let all = null;
+    for (const k of keys) { // 기본 키로 조회, 실패하면 예비 키로
+      try {
+        const got = [];
+        let tok = "";
+        for (let i = 0; i < 4; i++) {
+          const r = await fetchTimeout(
+            `${GEMINI_API}/models?pageSize=200${tok ? "&pageToken=" + encodeURIComponent(tok) : ""}&key=` + encodeURIComponent(k.key),
+            {}, 8000);
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          const j = await r.json();
+          got.push(...(j.models || []));
+          tok = j.nextPageToken || "";
+          if (!tok) break;
+        }
+        all = got;
+        break;
+      } catch {}
+    }
+    if (!all) throw new Error("model list failed");
+    const named = all.map((m) => ({ n: String(m.name).replace(/^models\//, ""), m: m.supportedGenerationMethods || [] }));
+    const fresh = {
+      t: Date.now(), k: keyId,
+      gen: named.filter((x) => x.m.includes("generateContent")).map((x) => x.n),
+      live: named.filter((x) => x.m.includes("bidiGenerateContent")).map((x) => x.n),
+    };
+    localStorage.setItem("ec_models", JSON.stringify(fresh));
+    return fresh;
+  } catch {
+    return cache && cache.k === keyId ? cache : null; // 조회 실패 → 오래된 캐시라도, 없으면 고정 목록만
+  }
+}
+
+// 정식 → preview, 일반 → lite 순으로, 같은 그룹 안에서는 버전이 높은 순
+function rankModels(names) {
+  const ver = (n) => { const m = n.match(/gemini-(\d+(?:\.\d+)?)/); return m ? parseFloat(m[1]) : 0; };
+  const pre = (n) => (/preview|exp/.test(n) ? 1 : 0);
+  const lite = (n) => (/lite/.test(n) ? 1 : 0);
+  return [...names].sort((a, b) => pre(a) - pre(b) || lite(a) - lite(b) || ver(b) - ver(a) || a.localeCompare(b));
+}
+
+// 설정의 모델 모드: custom=직접 지정 모델 먼저, stable=flash 계열만, latest(기본)=gemini-4-* 등 pro 제외 전체
+async function reportModelCandidates() {
+  if (state.modelMode === "custom" && state.modelName) {
+    return [...new Set([state.modelName, ...REPORT_FALLBACK])];
+  }
+  const latest = state.modelMode !== "stable";
+  const c = await fetchModelList();
+  const bad = modelBad();
+  const usable = latest
+    ? (n) => /^gemini-/.test(n) && !NOT_TEXT_MODEL.test(n) && !/pro/.test(n)
+    : (n) => /^gemini-.*flash/.test(n) && !NOT_TEXT_MODEL.test(n);
+  const keys = geminiKeys();
+  const open = (n) => keys.some((k) => !bad[badTag(k, n)]);
+  const auto = c
+    ? rankModels(c.gen.filter(usable)).filter(open).slice(0, latest ? REPORT_TRY_LATEST : REPORT_TRY_STABLE)
+    : [];
+  return [...new Set([...auto, ...REPORT_FALLBACK])];
+}
+
+async function liveModelCandidates() {
+  const c = await fetchModelList();
+  const bad = modelBad();
+  const keys = geminiKeys();
+  const auto = c
+    ? rankModels(c.live.filter((n) => /live|native-audio/.test(n) && !NOT_LIVE_MODEL.test(n)))
+        .filter((n) => keys.some((k) => !bad[badTag(k, n)])).slice(0, 3)
+    : [];
+  return [...new Set([...auto, ...LIVE_MODELS])];
+}
+
+// 실시간 수업 시도 순서: 모델마다 기본 키 → 예비 키 (해당 키에서 막힌 자동 선택 모델은 제외)
+async function liveAttempts() {
+  const keys = geminiKeys();
+  const models = await liveModelCandidates();
+  const bad = modelBad();
+  const out = [];
+  for (const m of models) for (const k of keys) {
+    if (LIVE_MODELS.includes(m) || !bad[badTag(k, m)]) out.push({ m, k });
+  }
+  return out;
+}
+
+/* Gemini 텍스트 생성 (JSON 응답). 모델 순서대로, 모델마다 기본 키 → 예비 키로 시도:
+   - 429(한도 초과)·404 → 그 키에서 이 모델을 6시간 건너뛰고 "다음 키"로 (= 유료→무료 자동 전환)
+   - 키 오류(401/403, "API key") → 이번 호출에서 그 키를 빼고 다음 키로, 모든 키가 오류면 중단
+   - 503(과부하)·무응답·빈 응답·그 밖의 400·네트워크 끊김 → 다음 모델로 (끊김은 같은 모델 1회 재시도)
+   성공하면 state.lastGemini = { model, label } 에 어떤 모델·키를 썼는지 남김 */
+async function geminiJson(prompt, onNote) {
+  const keys = geminiKeys();
+  if (!keys.length) throw new Error("Gemini 키가 없습니다 — ⚙️ 설정에서 입력하세요");
+  const models = await reportModelCandidates();
+  const deadKeys = new Set();
   let lastErr = "생성 실패";
+  modelLoop:
   for (const m of models) {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=`
-      + encodeURIComponent(state.geminiKey),
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { responseMimeType: "application/json" },
-        }),
+    for (const k of keys) {
+      if (deadKeys.has(k.key)) continue;
+      if (!REPORT_FALLBACK.includes(m) && modelBad()[badTag(k, m)]) continue;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let res, body;
+        try {
+          res = await fetchTimeout(`${GEMINI_API}/models/${m}:generateContent?key=` + encodeURIComponent(k.key), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: prompt }] }],
+              generationConfig: { responseMimeType: "application/json" },
+            }),
+          }, REPORT_FALLBACK.includes(m) ? REPORT_TIMEOUT_MS : REPORT_AUTO_TIMEOUT_MS);
+          body = await res.json().catch(() => ({}));
+        } catch (e) {
+          if (e.name === "AbortError") { lastErr = "응답이 너무 오래 걸려요"; markModelBad(badTag(k, m)); if (onNote) onNote(m); continue modelLoop; }
+          lastErr = "네트워크 연결이 끊겼어요 (" + e.message + ")";
+          if (attempt === 0) { await sleep(1500); continue; }
+          if (onNote) onNote(m);
+          continue modelLoop; // 기기 네트워크 문제 — 키를 바꿔도 같으니 다음 모델로
+        }
+        if (res.ok) {
+          const parts = (((body.candidates || [])[0] || {}).content || {}).parts || [];
+          const text = parts.map((p) => p.text || "").join("");
+          if (text.trim()) { state.lastGemini = { model: m, label: k.label }; return text; }
+          lastErr = "빈 응답이 왔어요";
+          if (onNote) onNote(m);
+          continue modelLoop;
+        }
+        lastErr = (body.error && body.error.message) || "HTTP " + res.status;
+        if (res.status === 429 || res.status === 404) { markModelBad(badTag(k, m)); break; } // → 같은 모델, 다음 키
+        if (res.status === 503) {
+          if (!REPORT_FALLBACK.includes(m)) markModelBad(badTag(k, m), MODEL_BUSY_TTL);
+          if (onNote) onNote(m);
+          continue modelLoop;
+        }
+        // 401/403·"API key" 오류 → 이 키는 이번 호출에서 제외하고 다음 키로
+        if (res.status === 401 || res.status === 403 || /api.?key/i.test(lastErr)) {
+          deadKeys.add(k.key);
+          if (deadKeys.size === keys.length) throw new Error(lastErr);
+          break;
+        }
+        // 그 밖의 400 등 → 이 모델이 요청 형식을 못 받는 경우 — 다음 모델로
+        markModelBad(badTag(k, m));
+        if (onNote) onNote(m);
+        continue modelLoop;
       }
-    );
-    const body = await res.json();
-    if (res.ok) return body.candidates[0].content.parts.map((p) => p.text || "").join("");
-    lastErr = (body.error && body.error.message) || lastErr;
-    if (res.status !== 429 && res.status !== 503) break; // 과부하만 다음 모델로
+    }
+    if (onNote) onNote(m);
   }
   throw new Error(lastErr);
 }
 
 async function generateSentences() {
-  if (!state.geminiKey) {
+  if (!geminiKeys().length) {
     setStatus("⚙️ 설정에서 Gemini 키를 입력하면 AI 새 문장을 만들 수 있어요");
     $("#modal").classList.remove("hidden");
     return;
@@ -342,7 +553,7 @@ JSON 배열로만 응답: [{"text": "영어 문장", "tip": "한국어 팁 (dril
     state.queueKey = ""; // 큐 재생성 — 새 문장이 맨 앞으로
     state.idx = 0;
     renderSentence();
-    setStatus(`✨ AI가 새 문장 ${items.length}개를 만들었어요!`);
+    setStatus(`✨ AI가 새 문장 ${items.length}개를 만들었어요!` + (state.lastGemini && state.lastGemini.label === "예비" ? " (예비 키 사용)" : ""));
     scheduleSync();
   } catch (e) {
     setStatus("❌ " + e.message);
@@ -584,12 +795,11 @@ async function stopAndAssess() {
       const bank = getBank();
       const it = bank.find((b) => b.id === cur.review.id);
       if (it) {
-        it.drill = (it.drill || 0) + 1;
-        if (data.pron >= 80 && it.drill >= 3) it.grad = true;
+        recordDrill(it, data.pron);
         setBank(bank);
         renderBank();
         if (it.grad) setStatus(`🎓 "${it.right.slice(0, 30)}..." 졸업! 완전히 익혔습니다`);
-        else setStatus(`완료! (이 문장 ${it.drill}회째 — 80점 이상 3회면 졸업)`);
+        else setStatus(`완료! (이 문장 ${it.drill}회째 · 80점 이상 ${it.pass || 0}/${PASS_COUNT}회 — 채우면 졸업)`);
         $("#answerText").classList.remove("hidden");
         return;
       }
@@ -686,7 +896,7 @@ function renderPhonemes(w) {
 function saveHistory(data, text) {
   const hist = JSON.parse(localStorage.getItem(pk("ec_history")) || "[]");
   hist.unshift({
-    d: new Date().toISOString().slice(0, 16).replace("T", " "),
+    d: localDateTime(),
     t: text,
     pron: data.pron, acc: data.accuracy, flu: data.fluency, pro: data.prosody,
   });
@@ -739,9 +949,16 @@ function applyConfig(cfg) {
   state.azureKey = cfg.azureKey || "";
   state.region = cfg.region || "koreacentral";
   state.geminiKey = cfg.geminiKey || "";
+  state.geminiFreeKey = cfg.geminiFreeKey || "";
+  state.modelMode = ["latest", "stable", "custom"].includes(cfg.modelMode) ? cfg.modelMode : "latest";
+  state.modelName = cfg.modelName || "";
+  $("#cfgModelMode").value = state.modelMode;
+  $("#cfgModelName").value = state.modelName;
+  $("#cfgModelNameRow").classList.toggle("hidden", state.modelMode !== "custom");
   $("#cfgRegion").value = state.region;
   $("#cfgKey").placeholder = state.azureKey ? "저장됨: " + maskKey(state.azureKey) : "Azure Speech 키";
   $("#cfgGemini").placeholder = state.geminiKey ? "저장됨 (변경 시에만 입력)" : "AIzaSy...";
+  $("#cfgGeminiFree").placeholder = state.geminiFreeKey ? "저장됨 (변경 시 입력 · 지우려면 - 입력)" : "AIzaSy... (선택)";
   $("#cfgGithub").placeholder = cfg.githubToken ? "저장됨 (변경 시에만 입력)" : "ghp_...";
   $("#keyBanner").classList.toggle("hidden", !!state.azureKey);
 }
@@ -766,10 +983,18 @@ function loadConfig() {
 function saveConfig() {
   const cfg = JSON.parse(localStorage.getItem("ec_cfg") || "{}");
   cfg.region = $("#cfgRegion").value;
+  cfg.modelMode = $("#cfgModelMode").value;
+  cfg.modelName = $("#cfgModelName").value.trim().replace(/^models\//, "");
+  // 키·모델 설정이 바뀌면 이전 키로 쌓인 "건너뛰기"·목록 캐시를 비움 (무료 키 때 막힌 모델이 유료 키에서 계속 제외되는 것 방지)
+  localStorage.removeItem("ec_model_bad");
+  localStorage.removeItem("ec_models");
   const k = $("#cfgKey").value.trim();
   if (k) cfg.azureKey = k;
   const g = $("#cfgGemini").value.trim();
   if (g) cfg.geminiKey = g;
+  const gf = $("#cfgGeminiFree").value.trim();
+  if (gf === "-") delete cfg.geminiFreeKey;
+  else if (gf) cfg.geminiFreeKey = gf;
   const ghtok = $("#cfgGithub").value.trim();
   if (ghtok) { cfg.githubToken = ghtok; delete cfg.gistId; }
   localStorage.setItem("ec_cfg", JSON.stringify(cfg));
@@ -783,6 +1008,7 @@ function saveConfig() {
   st.className = "cfg-status ok";
   $("#cfgKey").value = "";
   $("#cfgGemini").value = "";
+  $("#cfgGeminiFree").value = "";
   $("#cfgGithub").value = "";
   applyConfig(cfg);
   if (ghtok) syncNow(false); // 토큰 새로 저장 → 즉시 첫 동기화
@@ -918,11 +1144,7 @@ async function syncNow(silent) {
         dst.devices = { ...(cloud.devices || {}), ...(dst.devices || {}) };
         dst.shared = dst.shared || {};
         const ssh = cloud.shared || {};
-        dst.shared.wrongbank = mergeById(dst.shared.wrongbank, ssh.wrongbank, (b) => b.id, (x, y) => ({
-          ...x,
-          drill: Math.max(x.drill || 0, y.drill || 0),
-          grad: !!(x.grad || y.grad),
-        })).slice(0, 100);
+        dst.shared.wrongbank = mergeById(dst.shared.wrongbank, ssh.wrongbank, (b) => b.id, mergeBankItem).slice(0, 100);
         dst.shared.reports = mergeById(dst.shared.reports, ssh.reports, (r) => r.d + "|" + r.topic)
           .sort((a, b) => b.d.localeCompare(a.d)).slice(0, 20);
         dst.shared.deleted = [...new Set([...(dst.shared.deleted || []), ...(ssh.deleted || [])])].slice(-200);
@@ -961,11 +1183,7 @@ async function syncNow(silent) {
         dst.devices = { ...(src.devices || {}), ...(dst.devices || {}) };
         dst.shared = dst.shared || {};
         const ssh = src.shared || {};
-        dst.shared.wrongbank = mergeById(dst.shared.wrongbank, ssh.wrongbank, (b) => b.id, (x, y) => ({
-          ...x,
-          drill: Math.max(x.drill || 0, y.drill || 0),
-          grad: !!(x.grad || y.grad),
-        })).slice(0, 100);
+        dst.shared.wrongbank = mergeById(dst.shared.wrongbank, ssh.wrongbank, (b) => b.id, mergeBankItem).slice(0, 100);
         dst.shared.reports = mergeById(dst.shared.reports, ssh.reports, (r) => r.d + "|" + r.topic).slice(0, 20);
         dst.shared.deleted = [...new Set([...(dst.shared.deleted || []), ...(ssh.deleted || [])])].slice(-200);
         delete cloud.profiles[dup.id];
@@ -1006,11 +1224,7 @@ async function syncNow(silent) {
       ])].slice(-200);
       P.shared.deleted = deleted;
       localStorage.setItem(pk("ec_deleted"), JSON.stringify(deleted));
-      let bank = mergeById(getBank(), P.shared.wrongbank, (b) => b.id, (x, y) => ({
-        ...x,
-        drill: Math.max(x.drill || 0, y.drill || 0),
-        grad: !!(x.grad || y.grad),
-      }));
+      let bank = mergeById(getBank(), P.shared.wrongbank, (b) => b.id, mergeBankItem);
       bank = bank.filter((b) => !deleted.includes(b.id));
       bank.sort((x, y) => (y.id > x.id ? 1 : -1));
       P.shared.wrongbank = bank.slice(0, 100);
@@ -1173,7 +1387,7 @@ const TOPICS_BY_LEVEL = {
 };
 function topicsFor() { return TOPICS_BY_LEVEL[levelOf()] || TOPICS_BY_LEVEL.advanced; }
 
-// ListModels(bidiGenerateContent 지원) 조회 결과 기준 (2026-07)
+// 고정 안전망 — 평소엔 liveModelCandidates()가 ListModels로 고른 최신 모델을 먼저 시도한다
 const LIVE_MODELS = [
   "gemini-2.5-flash-native-audio-latest",
   "gemini-3.1-flash-live-preview",
@@ -1332,7 +1546,7 @@ function appendTranscript(role, fragment) {
 
 async function startLesson() {
   if (conv.connected) return stopLesson("수업을 마쳤습니다. 리포트를 만들 수 있어요.");
-  if (!state.geminiKey) {
+  if (!geminiKeys().length) {
     $("#modal").classList.remove("hidden");
     $("#cfgStatus").textContent = "💬 회화 수업에는 Gemini 키가 필요합니다";
     $("#cfgStatus").className = "cfg-status fail";
@@ -1343,21 +1557,29 @@ async function startLesson() {
   conv.transcript = [];
   $("#transcript").innerHTML = "";
   $("#reportCard").classList.add("hidden");
+  $("#btnConnect").disabled = true;
+  convStatus("최신 모델 확인 중...", "wait");
+  conv.attempts = await liveAttempts();
+  conv.deadKeys = new Set();
   connectLive();
 }
 
 function connectLive() {
-  const model = LIVE_MODELS[conv.modelIdx];
-  convStatus(`연결 중... (${model.split("-").slice(0, 3).join("-")})`, "wait");
+  const { m: model, k: key } = conv.attempts[conv.modelIdx];
+  conv.using = `${model} · ${key.label} 키`;
+  convStatus(`연결 중... (${conv.using})`, "wait");
   $("#btnConnect").disabled = true;
   conv.setupDone = false;
   conv.intentional = false;
 
   const ws = new WebSocket(
     "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key="
-    + encodeURIComponent(state.geminiKey)
+    + encodeURIComponent(key.key)
   );
   conv.ws = ws;
+  // 12초 안에 setup이 끝나지 않으면 이 모델을 포기하고 다음 모델로 (onclose에서 이어짐)
+  clearTimeout(conv.setupTimer);
+  conv.setupTimer = setTimeout(() => { if (!conv.setupDone && conv.ws === ws) { try { ws.close(); } catch {} } }, 12000);
 
   ws.onopen = () => {
     ws.send(JSON.stringify({
@@ -1380,6 +1602,7 @@ function connectLive() {
     try { msg = JSON.parse(raw); } catch { return; }
 
     if (msg.setupComplete !== undefined) {
+      clearTimeout(conv.setupTimer);
       conv.setupDone = true;
       await beginStreaming();
       // 선생님이 먼저 인사하도록 트리거
@@ -1407,9 +1630,19 @@ function connectLive() {
     if (conv.intentional) { conv.intentional = false; return; } // 사용자가 직접 종료 → 이미 정리됨
     if (!conv.setupDone) {
       // 모델 미지원 등으로 setup 실패 → 다음 모델로 재시도
-      conv.failReasons.push(model + " → " + (ev.reason || "code " + ev.code));
-      if (conv.modelIdx < LIVE_MODELS.length - 1) {
-        conv.modelIdx += 1;
+      clearTimeout(conv.setupTimer);
+      const reason = ev.reason || "code " + ev.code;
+      conv.failReasons.push(`${model} (${key.label} 키) → ${reason}`);
+      const quota = /quota|exceed|exhausted|rate.?limit|429/i.test(reason);
+      const keyErr = /api.?key|permission|unauthori|forbidden|401|403/i.test(reason);
+      if (keyErr) conv.deadKeys.add(key.key);
+      else if (quota || !LIVE_MODELS.includes(model)) markModelBad(badTag(key, model));
+      // 다음 시도: 한도 초과·키 오류면 같은 모델을 다음 키로, 그 외(모델 문제·끊김)는 다음 모델로
+      let next = conv.modelIdx + 1;
+      while (next < conv.attempts.length &&
+        (conv.deadKeys.has(conv.attempts[next].k.key) || (!quota && !keyErr && conv.attempts[next].m === model))) next++;
+      if (next < conv.attempts.length) {
+        conv.modelIdx = next;
         connectLive();
       } else {
         $("#btnConnect").disabled = false;
@@ -1446,7 +1679,7 @@ async function beginStreaming() {
   $("#btnConnect").disabled = false;
   $("#btnConnect").textContent = "⏹ 수업 마치기";
   $("#btnEndReport").disabled = false;
-  convStatus("🟢 수업 중 — 편하게 말씀하세요", "live");
+  convStatus(`🟢 수업 중 — 편하게 말씀하세요 (${conv.using || ""})`, "live");
   $("#convTimer").classList.remove("hidden");
   conv.timerId = setInterval(() => {
     const s = Math.floor((Date.now() - conv.startAt) / 1000);
@@ -1462,7 +1695,7 @@ function endLessonCleanup() {
     if (sec >= 10) {
       const sessions = JSON.parse(localStorage.getItem(pk("ec_sessions")) || "[]");
       sessions.unshift({
-        d: new Date().toISOString().slice(0, 16).replace("T", " "),
+        d: localDateTime(),
         topic: conv.topic.label,
         sec,
       });
@@ -1526,31 +1759,10 @@ corrections는 report의 교정 문장과 동일한 3~5개. right는 발음 연�
 대화록:
 ${turns}`;
 
-  const REPORT_MODELS = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite"];
   try {
-    let data = null, lastErr = "리포트 생성 실패";
-    for (const m of REPORT_MODELS) {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=`
-        + encodeURIComponent(state.geminiKey),
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: { responseMimeType: "application/json" },
-          }),
-        }
-      );
-      const body = await res.json();
-      if (res.ok) { data = body; break; }
-      lastErr = (body.error && body.error.message) || lastErr;
-      // 과부하/한도 초과(429, 503)면 다음 모델로, 그 외(키 오류 등)는 즉시 중단
-      if (res.status !== 429 && res.status !== 503) break;
-      $("#reportBody").textContent = `모델 혼잡 — 다른 모델로 재시도 중 (${m} → 다음)...`;
-    }
-    if (!data) throw new Error(lastErr + " (잠시 후 📋 버튼을 다시 눌러주세요 — 대화록은 유지됩니다)");
-    const raw = data.candidates[0].content.parts.map((p) => p.text || "").join("");
+    const raw = await geminiJson(prompt, (m) => {
+      $("#reportBody").textContent = `모델 응답 없음 — 다른 모델로 재시도 중 (${m} → 다음)...`;
+    }).catch((e) => { throw new Error(e.message + " (잠시 후 📋 버튼을 다시 눌러주세요 — 대화록은 유지됩니다)"); });
     let parsed = null;
     try { parsed = JSON.parse(raw); } catch { /* JSON 실패 시 원문 그대로 표시 */ }
     const reportMd = (parsed && parsed.report) ? parsed.report : raw;
@@ -1560,9 +1772,10 @@ ${turns}`;
     if (added > 0) {
       html += `<p class="bank-note">🗂 오답 은행에 ${added}문장 추가됨 — 🔤 발음 연습의 <b>오답 복습</b> 탭에서 "고쳐 말하기" 훈련을 해보세요!</p>`;
     }
+    if (state.lastGemini) html += `<p class="hint">🤖 ${escapeHtml(state.lastGemini.model)} · ${state.lastGemini.label} 키</p>`;
     $("#reportBody").innerHTML = html;
     const reports = JSON.parse(localStorage.getItem(pk("ec_reports")) || "[]");
-    reports.unshift({ d: new Date().toISOString().slice(0, 16).replace("T", " "), topic: conv.topic.label, report: reportMd });
+    reports.unshift({ d: localDateTime(), topic: conv.topic.label, report: reportMd });
     localStorage.setItem(pk("ec_reports"), JSON.stringify(reports.slice(0, 20)));
     scheduleSync();
   } catch (e) {
@@ -1596,8 +1809,8 @@ function calcStreak(daily) {
   let streak = 0;
   const day = new Date();
   // 오늘 기록이 없으면 어제부터 센다
-  if (!daily[day.toISOString().slice(0, 10)]) day.setDate(day.getDate() - 1);
-  while (daily[day.toISOString().slice(0, 10)]) {
+  if (!daily[localDate(day)]) day.setDate(day.getDate() - 1);
+  while (daily[localDate(day)]) {
     streak++;
     day.setDate(day.getDate() - 1);
   }
@@ -1632,7 +1845,7 @@ function renderDash() {
   for (let i = 13; i >= 0; i--) {
     const dt = new Date();
     dt.setDate(dt.getDate() - i);
-    const k = dt.toISOString().slice(0, 10);
+    const k = localDate(dt);
     const d = daily[k];
     days.push({
       label: (dt.getMonth() + 1) + "/" + dt.getDate(),
@@ -1744,7 +1957,7 @@ function renderFamily() {
     for (let i = 0; i < 7; i++) {
       const dt = new Date();
       dt.setDate(dt.getDate() - i);
-      const d = daily[dt.toISOString().slice(0, 10)];
+      const d = daily[localDate(dt)];
       if (d) { wn += d.n; wsum += d.pronSum; wconv += d.convSec; }
     }
     const dates = Object.keys(daily).sort();
@@ -1962,7 +2175,7 @@ function ltAssign(level, score) {
   if (p) {
     p.level = level;
     p.levelScore = score != null ? score : undefined;
-    p.levelDate = new Date().toISOString().slice(0, 10);
+    p.levelDate = localDate();
     p.updated = Date.now();
     setProfiles(ps);
   }
@@ -2100,6 +2313,7 @@ function init() {
   $("#bannerOpen").onclick = () => $("#modal").classList.remove("hidden");
   $("#cfgClose").onclick = () => $("#modal").classList.add("hidden");
   $("#cfgSave").onclick = saveConfig;
+  $("#cfgModelMode").onchange = () => $("#cfgModelNameRow").classList.toggle("hidden", $("#cfgModelMode").value !== "custom");
   $("#cfgTest").onclick = testConfig;
   $("#modal").onclick = (e) => { if (e.target === $("#modal")) $("#modal").classList.add("hidden"); };
   $("#cfgLevelTest").onclick = () => { $("#modal").classList.add("hidden"); openLevelTest(); };

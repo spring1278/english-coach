@@ -13,7 +13,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Jua&display=swap">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
-<link rel="stylesheet" href="style.css?v=20260713h">
+<link rel="stylesheet" href="style.css?v=20261217c">
 <script src="https://cdn.jsdelivr.net/npm/microsoft-cognitiveservices-speech-sdk@latest/distrib/browser/microsoft.cognitiveservices.speech.sdk.bundle-min.js"></script>
 </head>
 <body>
@@ -238,9 +238,16 @@
       <a href="https://portal.azure.com" target="_blank" rel="noopener">portal.azure.com</a> →
       만들어둔 Speech 리소스 → <b>키 및 엔드포인트</b>에서 키 1 복사.
     </p>
-    <label>Gemini API 키 <span class="sub">— 💬 회화 수업용</span>
+    <label>Gemini API 키 <span class="sub">— 💬 회화 수업용 · 기본 (유료 키 권장)</span>
       <input type="password" id="cfgGemini" placeholder="AIzaSy...">
     </label>
+    <label>Gemini 예비 키 <span class="sub">— 무료 프로젝트 키 (선택)</span>
+      <input type="password" id="cfgGeminiFree" placeholder="AIzaSy... (선택)">
+    </label>
+    <p class="hint">
+      기본 키가 <b>한도 초과</b>나 키 오류로 막히면 자동으로 예비 키로 바꿔 이어갑니다.
+      유료 키에 하루 사용 한도를 걸어두면, 한도를 넘는 순간부터 무료 키로 전환됩니다.
+    </p>
     <p class="hint">
       <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>
       에서 무료 발급.</p>
@@ -268,6 +275,20 @@
         <option value="westeurope">westeurope (서유럽)</option>
       </select>
     </label>
+    <label>Gemini 모델 <span class="sub">— 리포트·AI 새 문장용</span>
+      <select id="cfgModelMode">
+        <option value="latest">자동 · 최신 포함 (기본)</option>
+        <option value="stable">자동 · 안정 (flash 계열만)</option>
+        <option value="custom">직접 지정</option>
+      </select>
+    </label>
+    <label id="cfgModelNameRow" class="hidden">모델 이름
+      <input type="text" id="cfgModelName" placeholder="예: gemini-4-neon" autocapitalize="off" autocorrect="off" spellcheck="false">
+    </label>
+    <p class="hint">
+      자동 모드는 키로 조회한 최신 모델을 먼저 쓰고, 한도 초과·무응답이면 건너뜁니다. 유료 키라면 gemini-4 계열도 쓰입니다.
+      회화 수업(실시간)은 항상 자동입니다.
+    </p>
     <p id="cfgStatus" class="cfg-status"></p>
     <div class="row">
       <button id="cfgTest" class="btn ghost">연결 테스트</button>
@@ -278,8 +299,8 @@
   </div>
 </div>
 
-<script src="sentences.js?v=20260713h"></script>
-<script src="app.js?v=20260713h"></script>
+<script src="sentences.js?v=20261217c"></script>
+<script src="app.js?v=20261217c"></script>
 <script>
   // PWA 서비스워커 (https에서만 — 로컬 개발 시 캐시 꼬임 방지)
   if ("serviceWorker" in navigator && location.protocol === "https:") {

@@ -17,7 +17,7 @@ python server.py    # 또는 start.bat 더블클릭
 → http://localhost:8735 (로컬 서버는 edge-tts 원어민 음성 + config.json 키 백업 제공)
 
 ### 폰 (GitHub Pages 배포 후)
-1. https://spring1277.github.io/english-coach/ 접속 (배포 후)
+1. https://spring1278.github.io/english-coach/ 접속 (배포 후)
 2. ⚙️ 설정에서 Azure·Gemini 키 입력 (기기별 1회, localStorage 저장)
 3. Chrome 메뉴 → **홈 화면에 추가** → 앱처럼 사용
 
@@ -42,7 +42,7 @@ python server.py    # 또는 start.bat 더블클릭
 
 my-apps 저장소에서 서브트리 푸시:
 ```
-git remote add ec https://github.com/spring1277/english-coach.git   # 최초 1회
+git remote add ec https://github.com/spring1278/english-coach.git   # 최초 1회
 git subtree push --prefix english-coach ec main
 ```
 GitHub 저장소 Settings → Pages → Deploy from a branch → main / (root)
